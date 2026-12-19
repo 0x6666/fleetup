@@ -210,29 +210,20 @@ release_asset_url() {
     printf '%s\t%s\n' "$url" "$version"
 }
 
-# install_binary 安装目录 架构 [版本]：下载并解压为 fleetup.<版本>，再把 fleetup 指向它（与自升级布局一致）
-install_binary() {
-    local dir="$1" arch="$2" want="${3:-}" url version tmp
-    IFS=$'\t' read -r url version <<<"$(release_asset_url "$arch" "$want")"
+# 在安装目录内下载并检查新程序，等配置和 supervisor 准备好后再切换入口。
+prepare_binary() {
+    local tmp="$1" arch="$2" want="${3:-}" url version asset
+    asset="$(release_asset_url "$arch" "$want")" || die "无法确定安装包"
+    IFS=$'\t' read -r url version <<<"$asset"
     info "下载 $PROGRAM_NAME $version (linux-$arch) ..."
-    tmp="$(mktemp -d)"
     local progress=-sS
     [ "$HAS_TTY" = 1 ] && progress=--progress-bar
     if ! curl -fL "$progress" --retry 3 -o "$tmp/fleetup.xz" "$url" || ! xz -d "$tmp/fleetup.xz"; then
-        rm -rf "$tmp"
         die "下载或解压失败：$url"
     fi
     chmod 0755 "$tmp/fleetup"
-    if ! "$tmp/fleetup" -v >/dev/null 2>&1; then
-        rm -rf "$tmp"
-        die "下载的程序无法运行，请确认架构是否正确"
-    fi
-    mkdir -p "$dir"
-    mv -f "$tmp/fleetup" "$dir/$PROGRAM_NAME.${version#v}"
-    rm -rf "$tmp"
-    ln -sfn "$dir/$PROGRAM_NAME.${version#v}" "$dir/$PROGRAM_NAME"
+    "$tmp/fleetup" -v >/dev/null 2>&1 || die "下载的程序无法运行，请确认架构是否正确"
     INSTALLED_VERSION="$version"
-    ok "已安装 $dir/$PROGRAM_NAME -> $PROGRAM_NAME.${version#v}"
 }
 
 # ---------------------------------------------------------------- 配置
@@ -328,9 +319,11 @@ configure_edge() {
     default_name="$(hostname -s 2>/dev/null || hostname)"
     while true; do
         ask CFG_NODE_NAME "节点名称 node_name" "$default_name" "${FLEETUP_NODE_NAME:-}"
-        [[ "$CFG_NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && break
-        [ -n "${FLEETUP_NODE_NAME:-}" ] && die "node_name 只能包含字母、数字、点、下划线和连字符"
-        warn "node_name 只能包含字母、数字、点、下划线和连字符"
+        [[ "$CFG_NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$CFG_NODE_NAME" != [Mm][Aa][Ss][Tt][Ee][Rr] ]] && break
+        warn "node_name 必须以字母或数字开头，仅限字母、数字、点、下划线和连字符，最长 64 字符，不能为 master"
+        if [ -n "${FLEETUP_NODE_NAME:-}" ] || [ "$HAS_TTY" != 1 ]; then
+            die "请重新设置 FLEETUP_NODE_NAME"
+        fi
     done
     while true; do
         ask CFG_MASTER_URL "Master 地址（ws:// 或 wss:// 开头，以 /ws 结尾）" "" "${FLEETUP_MASTER_URL:-}"
@@ -461,15 +454,80 @@ EOF
 }
 
 reload_program() {
-    supervisorctl reread >/dev/null </dev/null
-    supervisorctl update >/dev/null </dev/null
-    supervisorctl restart "$PROGRAM_NAME" >/dev/null 2>&1 || supervisorctl start "$PROGRAM_NAME" >/dev/null 2>&1 || true
+    supervisorctl reread >/dev/null </dev/null || return 1
+    supervisorctl update "$PROGRAM_NAME" >/dev/null </dev/null || return 1
+    supervisorctl restart "$PROGRAM_NAME" >/dev/null 2>&1 || supervisorctl start "$PROGRAM_NAME" >/dev/null 2>&1 || return 1
     sleep 3
-    if supervisorctl status "$PROGRAM_NAME" 2>/dev/null | grep -q RUNNING; then
+    if supervisorctl status "$PROGRAM_NAME" 2>/dev/null | grep -Eq "^$PROGRAM_NAME[[:space:]]+RUNNING([[:space:]]|$)"; then
         ok "$PROGRAM_NAME 已在 supervisor 中运行"
     else
-        warn "$PROGRAM_NAME 未处于 RUNNING 状态，请查看日志：supervisorctl status $PROGRAM_NAME"
+        warn "$PROGRAM_NAME 未处于 RUNNING 状态，请检查 supervisorctl status $PROGRAM_NAME"
         supervisorctl status "$PROGRAM_NAME" 2>/dev/null || true
+        return 1
+    fi
+}
+
+backup_file() {
+    [ ! -d "$1" ] || die "安装目标不能是目录：$1"
+    if [ -e "$1" ] || [ -L "$1" ]; then cp -pP "$1" "$2"; fi
+}
+
+restore_file() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        mv -f "$1" "$2"
+    else
+        rm -f "$2"
+    fi
+}
+
+# 原入口可能是普通文件或相对软链接。即使重装同版本，也要保留原二进制。
+activate_program() (
+    local dir="$1" config="$2" target="$3" tmp="$4"
+    local entry="$dir/$PROGRAM_NAME" binary="$dir/$PROGRAM_NAME.${INSTALLED_VERSION#v}"
+    local reload_started=0 replacing_config=0
+    backup_file "$entry" "$tmp/old-entry"
+    backup_file "$binary" "$tmp/old-binary"
+    backup_file "$target" "$tmp/old-program"
+    if [ -f "$tmp/config" ]; then
+        backup_file "$config" "$tmp/old-config"
+        replacing_config=1
+    fi
+
+    touch "$tmp/pending"
+    trap 'restore_program' EXIT
+    mv -f "$tmp/fleetup" "$binary"
+    ln -s "$binary" "$tmp/entry"
+    mv -f "$tmp/entry" "$entry"
+    if [ -f "$tmp/config" ]; then mv -f "$tmp/config" "$config"; fi
+    mv -f "$tmp/program" "$target"
+    reload_started=1
+    reload_program || die "启动 $PROGRAM_NAME 失败"
+    rm -f "$tmp/pending"
+    trap - EXIT
+)
+
+# 仅由 activate_program 的失败路径触发。恢复失败时保留备份，供手动恢复。
+restore_program() {
+    warn "正在恢复安装前的文件"
+    restore_file "$tmp/old-binary" "$binary"
+    restore_file "$tmp/old-entry" "$entry"
+    if [ "$replacing_config" = 1 ]; then restore_file "$tmp/old-config" "$config"; fi
+    restore_file "$tmp/old-program" "$target"
+    rm -f "$tmp/pending"
+    if [ "$reload_started" = 1 ]; then
+        if [ -f "$target" ]; then
+            reload_program || warn "已恢复原入口，旧程序启动失败，请检查 supervisor 日志"
+        else
+            supervisorctl reread >/dev/null </dev/null && supervisorctl update "$PROGRAM_NAME" >/dev/null </dev/null || warn "请检查 supervisor 配置"
+        fi
+    fi
+}
+
+cleanup_staging() {
+    if [ -e "$INSTALL_TMP/pending" ]; then
+        warn "安装未完成，备份保留在 $INSTALL_TMP"
+    else
+        rm -rf "$INSTALL_TMP"
     fi
 }
 
@@ -517,43 +575,36 @@ main() {
         role="$(detect_role "$config")"
         [ -n "$role" ] || die "无法从 $config 判断角色"
         step "升级 FleetUp"
-        install_binary "$dir" "$arch" "${FLEETUP_VERSION:-}"
-        ensure_supervisor
-        start_supervisor_service
-        local conf
-        conf="$(supervisor_main_conf)"
-        [ -n "$conf" ] || die "未找到 supervisord 主配置"
-        write_program_conf "$(supervisor_include_target "$conf")" "$dir" "$config" "$role"
-        reload_program
-        ok "升级完成：$INSTALLED_VERSION"
-        return
+    else
+        step "填写配置"
+        ask_choice role "节点角色" edge "${FLEETUP_ROLE:-}" \
+            "edge|Edge（执行节点，连接到 Master）" \
+            "master|Master（管理节点，提供 Telegram 与 Web 控制台）"
+        if [ "$role" = master ]; then
+            configure_master
+        else
+            configure_edge
+        fi
+        step "安装 FleetUp"
     fi
 
-    step "填写配置"
-    ask_choice role "节点角色" edge "${FLEETUP_ROLE:-}" \
-        "edge|Edge（执行节点，连接到 Master）" \
-        "master|Master（管理节点，提供 Telegram 与 Web 控制台）"
-    if [ "$role" = master ]; then
-        configure_master
-    else
-        configure_edge
+    mkdir -p "$dir"
+    INSTALL_TMP="$(mktemp -d "$dir/.fleetup-install.XXXXXX")"
+    trap 'cleanup_staging' EXIT
+    prepare_binary "$INSTALL_TMP" "$arch" "${FLEETUP_VERSION:-}"
+    if [ "$action" != upgrade ]; then
+        if [ "$role" = master ]; then
+            write_master_config "$INSTALL_TMP/config"
+        else
+            write_edge_config "$INSTALL_TMP/config"
+        fi
+        # 首次读取会把明文令牌加密写回。校验成功前不替换用户配置。
+        "$INSTALL_TMP/fleetup" -c "$INSTALL_TMP/config" list >/dev/null 2>&1 </dev/null || die "新配置校验失败"
+        if [ -f "$config" ]; then
+            cp -p "$config" "$config.bak.$(date +%Y%m%d%H%M%S)"
+            info "已备份原配置"
+        fi
     fi
-
-    step "安装 FleetUp"
-    install_binary "$dir" "$arch" "${FLEETUP_VERSION:-}"
-    if [ -f "$config" ]; then
-        cp -p "$config" "$config.bak.$(date +%Y%m%d%H%M%S)"
-        info "已备份原配置"
-    fi
-    if [ "$role" = master ]; then
-        write_master_config "$config"
-    else
-        write_edge_config "$config"
-    fi
-    ok "已写入配置 $config"
-    # 首次加载会把明文令牌加密写回，同时校验配置
-    "$dir/$PROGRAM_NAME" -c "$config" list >/dev/null 2>&1 </dev/null || warn "配置校验未通过，请检查 $config"
-    ln -sfn "$dir/$PROGRAM_NAME" /usr/local/bin/$PROGRAM_NAME 2>/dev/null || true
 
     step "注册 supervisor 程序"
     ensure_supervisor
@@ -562,9 +613,13 @@ main() {
     conf="$(supervisor_main_conf)"
     [ -n "$conf" ] || die "未找到 supervisord 主配置"
     target="$(supervisor_include_target "$conf")"
-    write_program_conf "$target" "$dir" "$config" "$role"
-    info "已写入 $target"
-    reload_program
+    write_program_conf "$INSTALL_TMP/program" "$dir" "$config" "$role"
+    activate_program "$dir" "$config" "$target" "$INSTALL_TMP"
+    if [ "$action" = upgrade ]; then
+        ok "升级完成：$INSTALLED_VERSION"
+        return
+    fi
+    ln -sfn "$dir/$PROGRAM_NAME" /usr/local/bin/$PROGRAM_NAME 2>/dev/null || warn "未能创建全局命令入口"
 
     step "完成"
     info "版本：$INSTALLED_VERSION"
@@ -576,7 +631,9 @@ main() {
             info "${C_BOLD}已生成共享 auth_token（只显示这一次）：${C_RESET}$CFG_AUTH_TOKEN"
         fi
         info "为 Edge 生成专用令牌：$PROGRAM_NAME edge-token add <node_name>"
-        [ "$CFG_WEB_ENABLED" = true ] && info "Web 控制台：http://<本机地址>:${CFG_LISTEN_ADDR##*:}/ui/（公网访问请放在 HTTPS 反向代理之后）"
+        if [ "$CFG_WEB_ENABLED" = true ]; then
+            info "Web 控制台：http://<本机地址>:${CFG_LISTEN_ADDR##*:}/ui/（公网访问请放在 HTTPS 反向代理之后）"
+        fi
     else
         info "节点 $CFG_NODE_NAME 将连接 $CFG_MASTER_URL，可在 Master 的 Web 控制台或 Telegram 查看是否上线"
     fi
