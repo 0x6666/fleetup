@@ -291,6 +291,24 @@ write_edge_config() {
     chmod 0600 "$path"
 }
 
+# 新配置默认读取同级 services.d。list 会自动加密写回，校验时只读原文件、写入独立副本。
+validate_config() (
+    local services="$1/services.d" tmp="$2" file
+    if [ -e "$services" ] || [ -L "$services" ]; then
+        [ -d "$services" ] && [ -r "$services" ] && [ -x "$services" ] || die "无法读取服务配置目录：$services"
+        mkdir "$tmp/services.d" || die "创建临时服务配置目录失败"
+        # 与 loadServicesDir 一致，仅处理顶层非隐藏的 .toml 文件，展开文件软链接。
+        shopt -s nullglob
+        shopt -u dotglob
+        for file in "$services"/*.toml; do
+            if [ -d "$file" ] && [ ! -L "$file" ]; then continue; fi
+            [ -f "$file" ] || die "无效的服务配置文件：$file"
+            cp -L "$file" "$tmp/services.d/" || die "复制服务配置文件失败：$file"
+        done
+    fi
+    "$tmp/fleetup" -c "$tmp/config" list >/dev/null 2>&1 </dev/null || die "新配置校验失败，请检查配置及 services.d 中的服务和令牌"
+)
+
 configure_master() {
     ask CFG_LISTEN_ADDR "Master 监听地址（Edge 连接 ws://<地址>/ws，Web 控制台 /ui/）" "0.0.0.0:8080" "${FLEETUP_LISTEN_ADDR:-}"
     ask_secret CFG_AUTH_TOKEN "共享 auth_token（留空自动生成）" "${FLEETUP_AUTH_TOKEN:-}"
@@ -482,25 +500,26 @@ restore_file() {
 
 # 原入口可能是普通文件或相对软链接。即使重装同版本，也要保留原二进制。
 activate_program() (
-    local dir="$1" config="$2" target="$3" tmp="$4"
+    local dir="$1" config="" target="$3" tmp="$4" rollback
     local entry="$dir/$PROGRAM_NAME" binary="$dir/$PROGRAM_NAME.${INSTALLED_VERSION#v}"
-    local reload_started=0 replacing_config=0
     backup_file "$entry" "$tmp/old-entry"
     backup_file "$binary" "$tmp/old-binary"
     backup_file "$target" "$tmp/old-program"
     if [ -f "$tmp/config" ]; then
+        config="$2"
         backup_file "$config" "$tmp/old-config"
-        replacing_config=1
     fi
 
+    # 旧版 Bash 执行 EXIT 时可能已丢失函数局部变量。注册时转义并固定路径，最后一项标记是否已重载。
+    printf -v rollback 'restore_program %q %q %q %q %q' "$tmp" "$binary" "$entry" "$config" "$target"
     touch "$tmp/pending"
-    trap 'restore_program' EXIT
+    trap "$rollback 0" EXIT
     mv -f "$tmp/fleetup" "$binary"
     ln -s "$binary" "$tmp/entry"
     mv -f "$tmp/entry" "$entry"
-    if [ -f "$tmp/config" ]; then mv -f "$tmp/config" "$config"; fi
+    if [ -n "$config" ]; then mv -f "$tmp/config" "$config"; fi
     mv -f "$tmp/program" "$target"
-    reload_started=1
+    trap "$rollback 1" EXIT
     reload_program || die "启动 $PROGRAM_NAME 失败"
     rm -f "$tmp/pending"
     trap - EXIT
@@ -508,11 +527,14 @@ activate_program() (
 
 # 仅由 activate_program 的失败路径触发。恢复失败时保留备份，供手动恢复。
 restore_program() {
+    local tmp="$1" binary="$2" entry="$3" config="$4" target="$5" reload_started="$6"
+    local failed=0
     warn "正在恢复安装前的文件"
-    restore_file "$tmp/old-binary" "$binary"
-    restore_file "$tmp/old-entry" "$entry"
-    if [ "$replacing_config" = 1 ]; then restore_file "$tmp/old-config" "$config"; fi
-    restore_file "$tmp/old-program" "$target"
+    restore_file "$tmp/old-binary" "$binary" || failed=1
+    restore_file "$tmp/old-entry" "$entry" || failed=1
+    if [ -n "$config" ]; then restore_file "$tmp/old-config" "$config" || failed=1; fi
+    restore_file "$tmp/old-program" "$target" || failed=1
+    [ "$failed" = 0 ] || return 1
     rm -f "$tmp/pending"
     if [ "$reload_started" = 1 ]; then
         if [ -f "$target" ]; then
@@ -598,8 +620,7 @@ main() {
         else
             write_edge_config "$INSTALL_TMP/config"
         fi
-        # 首次读取会把明文令牌加密写回。校验成功前不替换用户配置。
-        "$INSTALL_TMP/fleetup" -c "$INSTALL_TMP/config" list >/dev/null 2>&1 </dev/null || die "新配置校验失败"
+        validate_config "$dir" "$INSTALL_TMP"
         if [ -f "$config" ]; then
             cp -p "$config" "$config.bak.$(date +%Y%m%d%H%M%S)"
             info "已备份原配置"
